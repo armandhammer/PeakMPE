@@ -25,25 +25,63 @@
 
 #define AFTERTOUCH 0x61
 
-static uint16_t owned;  /* voices whose slot holds a member value */
+static uint16_t owned;        /* voices whose slot holds a member value */
+static uint16_t at_pending;   /* note-on voices awaiting fpga_queue drain refresh */
+static uint32_t at_out[16];   /* QUEUE_SENT watermark once prior queued 0x61 drained */
 
-void mpe_pressure_voice(uint32_t v, uint32_t part, int role, int note_on)
+static void write_smooth(uint32_t v, int32_t smooth)
+{
+    uint32_t x = ((uint32_t)smooth >> 12) & 0xFFFFu;
+    fpga_voice_write((uint8_t)v, AFTERTOUCH, (int32_t)((x * x >> 15) & 0xFFFFu));
+}
+
+void mpe_pressure_voice(uint32_t v, uint32_t part, int role, uint8_t ch, int note_on)
 {
     uint16_t bit = (uint16_t)(1u << v);
-    uint8_t master = parts[part & 1][7];
+    uint8_t master = parts[part & 1u][FW_PART_CHAN_AT_OFFSET];
     if (role == MPE_ROLE_MEMBER) {
-        uint8_t p = mpe_chan_pressure[voice_channel[v]];
-        MPE_AT_SLOT(v) = (uint16_t)((p > master ? p : master) << 8);
+        uint8_t p = mpe_chan_pressure[ch];
+        *fw_voice_at_slot(v) = (uint16_t)((uint32_t)(p > master ? p : master) << 8);
         owned |= bit;
-    } else if (owned & bit) {
-        MPE_AT_SLOT(v) = (uint16_t)(master << 8);
-        owned &= (uint16_t)~bit;
+    } else {
+        if ((owned & bit) || (role == MPE_ROLE_MASTER && note_on)) {
+            *fw_voice_at_slot(v) = (uint16_t)((uint32_t)master << 8);
+            owned &= (uint16_t)~bit;
+        }
+        if (role == MPE_ROLE_STOCK)
+            at_pending &= (uint16_t)~bit;
     }
     if (note_on && role != MPE_ROLE_STOCK) {
         /* mod_update's maths (0x080143A0-0x080143F4) at a settled smoother */
-        int32_t smooth = (MPE_AT_SLOT(v) >> 4) << 16;
-        uint32_t x = ((uint32_t)smooth >> 12) & 0xFFFF;
-        MPE_AT_SMOOTH(v) = smooth;
-        fpga_voice_write((uint8_t)v, AFTERTOUCH, (int32_t)((x * x >> 15) & 0xFFFF));
+        uint32_t slot = *fw_voice_at_slot(v);
+        int32_t smooth = (int32_t)((slot >> 4) << 16);
+        *fw_voice_at_smooth(v) = smooth;
+        write_smooth(v, smooth);
+        /* If fpga_queue is non-empty, a stale queued 0x61 for voice v could
+         * drain after our direct write; refresh once those entries drain. */
+        uint32_t primask = fw_irq_save();
+        uint32_t depth = fw_fpga_queue_depth();
+        uint32_t sent = fw_fpga_queue_sent();
+        fw_irq_restore(primask);
+        if (depth != 0u) {
+            at_out[v] = sent + depth;
+            at_pending |= bit;
+        } else {
+            at_pending &= (uint16_t)~bit;
+        }
+    }
+}
+
+void mpe_pressure_tick(uint32_t queue_sent)
+{
+    uint16_t mask = at_pending;
+    while (mask) {
+        uint32_t v = (uint32_t)__builtin_ctz(mask);
+        uint16_t bit = (uint16_t)(1u << v);
+        mask &= (uint16_t)~bit;
+        if ((int32_t)(queue_sent - at_out[v]) >= 0) {
+            at_pending &= (uint16_t)~bit;
+            write_smooth(v, *fw_voice_at_smooth(v));
+        }
     }
 }

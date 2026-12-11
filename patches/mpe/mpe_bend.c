@@ -30,13 +30,13 @@
 #define OSC_MIN (-43691)             /* (s16) -32768 * 0x5555 >> 14 */
 #define OSC_MAX 43689                /* 32767 * 0x5555 >> 14 */
 
-int16_t mpe_bend_in[2];              /* what osc_pitch reads as the part bend */
+volatile int16_t mpe_bend_in[2];     /* what osc_pitch reads as the part bend */
 
 static int32_t smoothed[16];         /* member bend per voice, 16.16 */
 static int32_t offset[16];           /* added to osc_pitch's result */
 static uint16_t mpe_voices;          /* voices with an MPE role */
 
-void mpe_bend_voice(uint32_t v, uint32_t part, int role, const struct mpe_zone *z, int note_on)
+void mpe_bend_voice(uint32_t v, uint32_t part, int role, uint8_t ch, const struct mpe_zone *z, int note_on)
 {
     uint16_t bit = (uint16_t)(1u << v);
     if (role == MPE_ROLE_STOCK) {
@@ -46,7 +46,7 @@ void mpe_bend_voice(uint32_t v, uint32_t part, int role, const struct mpe_zone *
         return;
     }
     int kind = mpe_zone_kind(z);
-    int32_t target = role == MPE_ROLE_MEMBER ? mpe_chan_bend[voice_channel[v]] * 65536 : 0;
+    int32_t target = (role == MPE_ROLE_MEMBER) ? (int32_t)mpe_chan_bend[ch] * 65536 : 0;
     if (note_on || !(mpe_voices & bit))
         smoothed[v] = target;
     else
@@ -54,19 +54,14 @@ void mpe_bend_voice(uint32_t v, uint32_t part, int role, const struct mpe_zone *
     mpe_voices |= bit;
     int32_t bend = (smoothed[v] + 0x8000) >> 16;
     offset[v] = bend * mpe_live.note_range[kind] / 24
-              + part_bend_smoothed[part & 1] * mpe_live.master_range[kind] / 48;
-}
-
-int mpe_bend_stock(uint32_t v)
-{
-    return !(mpe_voices & (1u << v));
+              + part_bend_smoothed[part & 1u] * mpe_live.master_range[kind] / 48;
 }
 
 void mpe_bend_add(uint8_t *osc, uint32_t v)
 {
     if (!(mpe_voices & (1u << v)))
         return;
-    int32_t *out = (int32_t *)(osc + 0xC) + v;
+    volatile int32_t *out = fw_osc_pitch_out(osc, v);
     int32_t pitch = *out + offset[v];
     *out = pitch < OSC_MIN ? OSC_MIN : pitch > OSC_MAX ? OSC_MAX : pitch;
 }

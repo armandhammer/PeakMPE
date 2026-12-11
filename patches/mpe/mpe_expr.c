@@ -15,31 +15,34 @@
 
 #include "mpe_expr.h"
 
-int mpe_voice_role(uint32_t v, uint32_t part, const struct mpe_zone **zone)
+int mpe_voice_role(uint32_t v, uint32_t part, const struct mpe_zone **zone, uint8_t *ch_out)
 {
     uint8_t ch = voice_channel[v];
     const struct mpe_zone *z;
     *zone = 0;
-    if (ch == MPE_NONE || part > 1 || !mpe_part_on(part))
+    *ch_out = MPE_NONE;
+    if (ch >= 16u || part > 1u || !mpe_part_on(part))
         return MPE_ROLE_STOCK;
     z = mpe_zone_of(ch);
     if (!z || z->part != part)  /* the layout changed under a held voice */
         return MPE_ROLE_STOCK;
     *zone = z;
+    *ch_out = ch;
     return ch == z->master ? MPE_ROLE_MASTER : MPE_ROLE_MEMBER;
 }
 
 static void pitch(uint8_t *osc, uint32_t part, int note_on)
 {
-    uint32_t v = voice_loop_index & 0x0F;
-    if (osc[0] == 0) {
+    uint32_t v = voice_loop_index & 0x0Fu;
+    if (osc[0] == 0u) {
         const struct mpe_zone *z;
-        int role = mpe_voice_role(v, part, &z);
-        mpe_bend_voice(v, part, role, z, note_on);
-        mpe_pressure_voice(v, part, role, note_on);
-        mpe_slide_voice(v, role, note_on);
+        uint8_t ch;
+        int role = mpe_voice_role(v, part, &z, &ch);
+        mpe_bend_voice(v, part, role, ch, z, note_on);
+        mpe_pressure_voice(v, part, role, ch, note_on);
+        mpe_slide_voice(v, role, ch, note_on);
+        mpe_bend_in[part & 1u] = (role == MPE_ROLE_STOCK) ? part_bend_smoothed[part & 1u] : 0;
     }
-    mpe_bend_in[part & 1] = mpe_bend_stock(v) ? part_bend_smoothed[part & 1] : 0;
     osc_pitch(osc, part);
     mpe_bend_add(osc, v);
 }

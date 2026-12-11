@@ -56,7 +56,7 @@ describe.skipIf(reason !== null)("parity with tools/patch.py", () => {
       expect(ts.syx.length).toBe(pyOut.length);
       expect(Buffer.from(ts.syx).equals(pyOut)).toBe(true);
       expect(ts.sha256).toBe(await sha256(new Uint8Array(pyOut)));
-      expect(ts.sha256).toBe("28916b05a90e56f8091644031af03b01d1f7e10b0160ac2e6e1017ad8c08ac96");
+      expect(ts.sha256).toBe("5c4097862631929c2cc86c7fc3cf858cce80c22c34b1fbc5c76c99d70e005b27");
     } finally {
       rmSync(out, { recursive: true, force: true });
     }

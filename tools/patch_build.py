@@ -47,7 +47,7 @@ CFLAGS = [
     "-Os", "-std=c11", "-ffreestanding", "-nostdlib", "-fno-common",
     "-fno-tree-loop-distribute-patterns",  # no hidden memset/memcpy calls
     "-ffunction-sections", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
-    "-Wall", "-Wextra", "-Werror", "-g",
+    "-Wall", "-Wextra", "-Wstrict-prototypes", "-Wshadow", "-Wundef", "-Werror", "-g",
 ]
 ALLOWED_SECTIONS = {".text", ".bss"}
 

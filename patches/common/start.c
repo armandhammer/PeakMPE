@@ -14,9 +14,9 @@
 
 extern uint32_t __patch_bss_start[], __patch_bss_end[];
 
-void patch_init(void) __attribute__((weak));
+void patch_init(void) __attribute__((weak)) PATCH_EARLY_INIT;
 
-__attribute__((used, target("general-regs-only")))
+__attribute__((used)) PATCH_EARLY_INIT
 void __patch_start(void)
 {
     for (volatile uint32_t *p = __patch_bss_start; p < __patch_bss_end; p++)

@@ -1,9 +1,9 @@
 /* memset/memcpy for patch code. There is no libc, but GCC may emit calls to
  * these for struct copies and zeroing loops even with -ffreestanding. */
 
-#include <stddef.h>
-#include <stdint.h>
+#include "firmware.h"
 
+PATCH_EARLY_INIT
 void *memset(void *dst, int c, size_t n)
 {
     uint8_t *d = dst;
@@ -12,6 +12,7 @@ void *memset(void *dst, int c, size_t n)
     return dst;
 }
 
+PATCH_EARLY_INIT
 void *memcpy(void *restrict dst, const void *restrict src, size_t n)
 {
     uint8_t *d = dst;

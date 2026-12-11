@@ -58,6 +58,14 @@ void mpe_live_to_globals(void);
 /* Take changed globals +0x30..+0x33 into mpe_live now, as the main loop
  * does within one pass, and refresh the routing. */
 void mpe_globals_to_live(void);
+/* Read one global setting with range fallback (shared with mpe_ui.c). */
+uint8_t mpe_setting_read(uint32_t offset, uint8_t max, uint8_t fallback);
+/* What globals +0x30..+0x33 alone would put in effect. */
+void mpe_settings_view(struct mpe_live *out);
+
+/* Monotonic revision bumped whenever mpe_live, globals +0x30..+0x33, or
+ * mpe_clash changes; lets mpe_ui_poll skip redraw scans while idle. */
+extern uint32_t mpe_state_rev;
 
 /* --- Routing (mpe_route.c) ---------------------------------------------- */
 
@@ -105,21 +113,16 @@ extern uint8_t mpe_alloc_channel;
 /* First voice and voice count of a part: 16 voices in Single, 8 in Multi. */
 static inline uint32_t mpe_first_voice(uint32_t part) { return multi_mode ? part * 8 : 0; }
 static inline uint32_t mpe_voice_count(void) { return multi_mode ? 8 : 16; }
-/* The patch a part plays: patches[multi + part]. */
-static inline uint8_t *mpe_patch(uint32_t part) { return patches[(multi_mode ? 1 : 0) + part]; }
-
-/* --- Events for later modules (weak, empty by default) ------------------ */
-
-/* A message on a member channel that the core doesn't play itself: pitch
- * bend, channel pressure and CC 74 (after the core stored the value), poly
- * pressure, program change and other CCs. msg = [status, data...]. */
-void mpe_member_message(const struct mpe_zone *z, uint8_t ch, const uint8_t *msg);
-/* The live layout or a bend range changed (RPN 6, RPN 0, Settings). */
-void mpe_live_changed(void);
+/* The patch a part plays: patches[0] in Single, patches[1 + (part & 1)] in Multi. */
+static inline uint8_t *mpe_patch(uint32_t part) { return patches[multi_mode ? (1u + (part & 1u)) : 0u]; }
 
 /* Internal to the core. */
-void mpe_settings_init(void);
-void mpe_voice_init(void);
-int mpe_rpn_cc(uint8_t ch, uint8_t cc, uint8_t value, const struct mpe_zone *z);
+void mpe_settings_init(void) PATCH_EARLY_INIT;
+void mpe_voice_init(void) PATCH_EARLY_INIT;
+int mpe_rpn_cc(uint8_t ch, uint8_t ctrl, uint8_t value, const struct mpe_zone *z);
+void mpe_note_channel_set(uint8_t part, uint8_t note, uint8_t ch);
+void mpe_note_channel_clear(uint8_t part, uint8_t note, uint8_t ch);
+uint8_t mpe_mono_note_parts(uint8_t ch, uint8_t note);
+void mpe_mono_clear_part(uint8_t part);
 
 #endif

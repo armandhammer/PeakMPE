@@ -15,11 +15,20 @@
 #ifndef SUMMIT_FIRMWARE_H
 #define SUMMIT_FIRMWARE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Patch RAM that __patch_start doesn't clear (common/patch.ld): only for
  * variables written whole before their first use. */
 #define PATCH_NOINIT __attribute__((section(".noinit")))
+
+/* Pre-FPU boot routines called before system_init() sets CPACR (0x0801298A):
+ * prevent the compiler from emitting any VFP instructions or register spills. */
+#define PATCH_EARLY_INIT __attribute__((target("general-regs-only")))
+
+/* Freestanding memory helpers provided by patches/common/mem.c. */
+void *memset(void *dst, int c, size_t n) PATCH_EARLY_INIT;
+void *memcpy(void *restrict dst, const void *restrict src, size_t n) PATCH_EARLY_INIT;
 
 /* --- MIDI input -------------------------------------------------------- */
 
@@ -102,7 +111,7 @@ void mod_update(uint32_t part);
 void osc_pitch(uint8_t *osc, uint32_t part);
 
 /* Firmware main, called by Reset_Handler (and by __patch_start). inferred */
-void main_loop(void);
+void main_loop(void) __attribute__((noreturn));
 
 /* --- Settings ---------------------------------------------------------- */
 
@@ -180,5 +189,83 @@ extern volatile uint8_t timer_state[0x4C0];
  * 0x200, set at 0x08015694). observed (the FPGA side inferred) */
 extern volatile uint8_t voice_env_state[32];
 extern volatile uint16_t voice_env_level[32];
+
+/* --- Verified firmware layout constants and typed accessors ------------- */
+
+#define FW_PATCH_VOICE_MODE_OFFSET 0x22u /* 0 Mono, 1 MonoLG, 2 Mono2, 3 Poly, 4 Poly2 */
+#define FW_VOICE_MODE_POLY         3u
+#define FW_VOICE_MODE_POLY2        4u
+
+#define FW_PART_CHAN_AT_OFFSET     7u    /* parts[part][7]: part channel pressure */
+
+#define FW_VS_QUEUE_WR_OFFSET      0xBCu  /* fpga_queue write index (u16, entries) */
+#define FW_VS_WHEEL_OFFSET         0xCAu  /* smoothed mod wheel per engine (s16, +4*e) */
+#define FW_VS_AT_SLOT_OFFSET       0xE4u  /* per-voice AftTouch slot (u16, +2*v) */
+#define FW_VS_AT_SMOOTH_OFFSET     0x104u /* per-voice AftTouch smoother (s32, +4*v) */
+#define FW_VS_QUEUE_RD_OFFSET      0x144u /* fpga_queue read index (u16, TIM6 drain) */
+#define FW_VS_QUEUE_SENT_OFFSET    0x148u /* fpga_queue drained entry counter (u32) */
+#define FW_VS_ACTIVE_OFFSET        0x334u /* per-voice gate/active flag (u8, +v) */
+
+#define FW_FPGA_QUEUE_ENTRIES      128u   /* power-of-two ring size */
+#define FW_OSC_PITCH_OUT_OFFSET    0x0Cu  /* s32[16] result array inside osc*_pitch */
+
+/* Save PRIMASK and disable maskable IRQs (keeps HardFault/UsageFault active
+ * and nests cleanly, unlike raw cpsid f / cpsie f). */
+static inline uint32_t fw_irq_save(void)
+{
+    uint32_t primask;
+    __asm volatile("mrs %0, primask\n\tcpsid i" : "=r"(primask) :: "memory");
+    return primask;
+}
+
+static inline void fw_irq_restore(uint32_t primask)
+{
+    __asm volatile("msr primask, %0" :: "r"(primask) : "memory");
+}
+
+static inline uint8_t fw_voice_active(uint32_t v)
+{
+    return voice_state[FW_VS_ACTIVE_OFFSET + v];
+}
+
+static inline volatile uint16_t *fw_voice_at_slot(uint32_t v)
+{
+    return (volatile uint16_t *)(volatile void *)&voice_state[FW_VS_AT_SLOT_OFFSET + 2u * v];
+}
+
+static inline volatile int32_t *fw_voice_at_smooth(uint32_t v)
+{
+    return (volatile int32_t *)(volatile void *)&voice_state[FW_VS_AT_SMOOTH_OFFSET + 4u * v];
+}
+
+static inline int16_t fw_part_wheel_smoothed(uint32_t engine)
+{
+    return *(volatile int16_t *)(volatile void *)&voice_state[FW_VS_WHEEL_OFFSET + 4u * engine];
+}
+
+static inline uint16_t fw_fpga_queue_wr(void)
+{
+    return *(volatile uint16_t *)(volatile void *)&voice_state[FW_VS_QUEUE_WR_OFFSET];
+}
+
+static inline uint16_t fw_fpga_queue_rd(void)
+{
+    return *(volatile uint16_t *)(volatile void *)&voice_state[FW_VS_QUEUE_RD_OFFSET];
+}
+
+static inline uint32_t fw_fpga_queue_sent(void)
+{
+    return *(volatile uint32_t *)(volatile void *)&voice_state[FW_VS_QUEUE_SENT_OFFSET];
+}
+
+static inline uint32_t fw_fpga_queue_depth(void)
+{
+    return ((uint32_t)fw_fpga_queue_wr() - (uint32_t)fw_fpga_queue_rd()) & (FW_FPGA_QUEUE_ENTRIES - 1u);
+}
+
+static inline volatile int32_t *fw_osc_pitch_out(uint8_t *osc, uint32_t v)
+{
+    return (volatile int32_t *)(void *)(osc + FW_OSC_PITCH_OUT_OFFSET) + v;
+}
 
 #endif

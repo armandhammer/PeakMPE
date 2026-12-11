@@ -57,6 +57,9 @@ struct mpe_page {
     struct { uint8_t kind, pad; uint16_t index; } item[4];
 };
 
+_Static_assert(sizeof(struct mpe_desc) == 12, "mpe_desc must match stock 12-byte descriptor");
+_Static_assert(sizeof(struct mpe_page) == 0x18, "mpe_page must match stock 24-byte page record");
+
 #define STOCK_DESCS 0x30
 #define MPE_G_STATUS 0x34          /* read-only "Channels" item; globals[0x34] is never written */
 #define MPE_PAGE_AT 4              /* after MIDI CHANNEL (stock page 3) */
@@ -90,9 +93,10 @@ static const struct mpe_desc new_descs[] = {
     {0, 0, 0xFF, 0xFF, DISP_STATUS, "Channels"},
 };
 
-/* Last drawn per item. Only compared with what would be drawn now, so its
- * startup contents cost at most one redraw: not cleared (PATCH_NOINIT). */
-PATCH_NOINIT static char drawn[DISP_END - DISP_ZONE][FIELD + 1];
+/* Last drawn per item, plus cached poll state (zeroed in .bss). */
+static char drawn[DISP_END - DISP_ZONE][FIELD + 1];
+static const uint8_t *polled_page;
+static uint32_t polled_rev;
 
 static void page_init(struct mpe_page *p, const char *title)
 {
@@ -111,10 +115,7 @@ static void page_item(struct mpe_page *p, uint16_t index)
 /* Builds the tables and points menus[10] at the new Settings menu. */
 static void build_tables(void)
 {
-    const uint32_t *src = (const uint32_t *)global_param_desc;  /* word-aligned, 12-byte records */
-    uint32_t *dst = (uint32_t *)mpe_global_desc;
-    for (uint32_t i = 0; i < STOCK_DESCS * sizeof(struct mpe_desc) / 4; i++)
-        dst[i] = src[i];
+    memcpy(mpe_global_desc, global_param_desc, STOCK_DESCS * sizeof(struct mpe_desc));
     for (uint32_t i = 0; i <= MPE_G_STATUS - MPE_G_ZONE; i++)
         mpe_global_desc[MPE_G_ZONE + i] = new_descs[i];
 
@@ -167,42 +168,31 @@ uint8_t mpe_settings_page_index(void)
 
 /* --- Values --------------------------------------------------------------- */
 
-static uint8_t setting(uint32_t offset, uint8_t max, uint8_t fallback)
-{
-    uint8_t v = globals[offset];
-    return v == 0 || v > max ? fallback : v;
-}
-
-/* What the Settings alone would put in effect (as mpe_settings.c loads it). */
-static void settings_view(struct mpe_live *v)
-{
-    uint8_t zone = globals[MPE_G_ZONE];
-    uint8_t n = setting(MPE_G_MEMBERS, 15, MPE_DEFAULT_MEMBERS);
-    v->members[MPE_LOWER] = zone == 1 ? n : 0;
-    v->members[MPE_UPPER] = zone == 2 ? n : 0;
-    for (int z = 0; z < 2; z++) {
-        v->note_range[z] = setting(MPE_G_NOTE_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_NOTE_RANGE);
-        v->master_range[z] = setting(MPE_G_MASTER_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_MASTER_RANGE);
-    }
-}
-
 static void put_str(char **p, const char *s)
 {
     while (*s)
         *(*p)++ = *s++;
 }
 
+/* Iterative formatter for 0..999 (all MPE values are 0..96); no stack recursion. */
 static void put_num(char **p, uint32_t n)
 {
-    if (n >= 10)
-        put_num(p, n / 10);
-    *(*p)++ = (char)('0' + n % 10);
+    if (n > 999u)
+        n = 999u;
+    if (n >= 100u) {
+        *(*p)++ = (char)('0' + n / 100u);
+        n %= 100u;
+        *(*p)++ = (char)('0' + n / 10u);
+    } else if (n >= 10u) {
+        *(*p)++ = (char)('0' + n / 10u);
+    }
+    *(*p)++ = (char)('0' + n % 10u);
 }
 
 /* A number right-aligned in three columns, as stock prints them. */
 static void put_num3(char **p, uint32_t n)
 {
-    for (uint32_t w = n >= 100 ? 3 : n >= 10 ? 2 : 1; w < 3; w++)
+    for (uint32_t w = n >= 100u ? 3u : n >= 10u ? 2u : 1u; w < 3u; w++)
         *(*p)++ = ' ';
     put_num(p, n);
 }
@@ -230,7 +220,7 @@ static void render_view(const struct mpe_live *v, uint32_t display, char *out)
         if (lo && up)
             put_pair(&p, lo, up);
         else
-            put_num3(&p, lo ? lo : up ? up : setting(MPE_G_MEMBERS, 15, MPE_DEFAULT_MEMBERS));
+            put_num3(&p, lo ? lo : up ? up : mpe_setting_read(MPE_G_MEMBERS, 15, MPE_DEFAULT_MEMBERS));
         break;
     case DISP_NOTE:
         if (lo && up)
@@ -257,15 +247,21 @@ static void render(uint32_t display, char *out)
 {
     struct mpe_live saved;
     char other[FIELD + 1];
-    settings_view(&saved);
+    mpe_settings_view(&saved);
     render_view(&mpe_live, display, out);
     render_view(&saved, display, other);
     uint32_t n = 0;
     while (out[n])
         n++;
     int differs = 0;
-    for (uint32_t i = 0; i <= n; i++)
-        differs |= out[i] != other[i];
+    for (uint32_t i = 0; ; i++) {
+        if (out[i] != other[i]) {
+            differs = 1;
+            break;
+        }
+        if (!out[i])
+            break;
+    }
     if (differs && n < FIELD)
         out[n++] = '*';
     while (n < FIELD)
@@ -297,11 +293,20 @@ void mpe_ui_poll(void)
 {
     mode_request_poll();
     const uint8_t *page = ui_current_page();
-    if (!on_mpe_page(page) || ui_message_active())
+    if (!on_mpe_page(page) || ui_message_active()) {
+        polled_page = 0;
         return;
+    }
+    uint32_t rev = mpe_state_rev;
+    if (page == polled_page && rev == polled_rev)
+        return;
+    polled_page = page;
+    polled_rev = rev;
     const struct mpe_page *p = (const struct mpe_page *)page;
-    for (uint32_t i = 0; i < p->n_items; i++) {
+    for (uint32_t i = 0; i < p->n_items && i < 4u; i++) {
         uint32_t display = mpe_global_desc[p->item[i].index].display;
+        if (display < DISP_ZONE || display >= DISP_END)
+            continue;
         char now[FIELD + 1];
         render(display, now);
         const char *was = drawn[display - DISP_ZONE];
@@ -327,13 +332,13 @@ static void edit_setting(uint16_t index, int32_t delta)
         v = globals[MPE_G_ZONE];
         break;
     case MPE_G_MEMBERS:
-        v = setting(MPE_G_MEMBERS, 15, MPE_DEFAULT_MEMBERS);
+        v = mpe_setting_read(MPE_G_MEMBERS, 15, MPE_DEFAULT_MEMBERS);
         break;
     case MPE_G_NOTE_RANGE:
-        v = setting(MPE_G_NOTE_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_NOTE_RANGE);
+        v = mpe_setting_read(MPE_G_NOTE_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_NOTE_RANGE);
         break;
     default:
-        v = setting(MPE_G_MASTER_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_MASTER_RANGE);
+        v = mpe_setting_read(MPE_G_MASTER_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_MASTER_RANGE);
         break;
     }
     v += delta;
@@ -350,6 +355,10 @@ static void edit_setting(uint16_t index, int32_t delta)
 void mpe_ui_value_change(int32_t delta)
 {
     const uint8_t *page = ui_current_page();
+    if (!page || page[5] >= 4u) {
+        ui_value_change(delta);
+        return;
+    }
     const uint8_t *item = page + 6 + 4 * page[5];
     uint16_t index = (uint16_t)(item[2] | item[3] << 8);
     if (item[0] == 3 && on_mpe_page(page)) {
@@ -360,10 +369,12 @@ void mpe_ui_value_change(int32_t delta)
         ui_value_change(delta);
         return;
     }
-    uint8_t *flag = &patches[(multi_mode ? 1 : 0) + edit_part][MPE_FLAG_OFFSET];
-    int32_t v = delta ? *flag + delta : 0;
+    uint32_t slot = multi_mode ? (1u + (edit_part & 1u)) : 0u;
+    uint8_t *flag = &patches[slot][MPE_FLAG_OFFSET];
+    int32_t cur = (*flag == 1u) ? 1 : 0;
+    int32_t v = delta ? cur + delta : 0;
     v = v < 0 ? 0 : v > 1 ? 1 : v;
-    if (v != *flag) {
+    if ((uint8_t)v != *flag) {
         *flag = (uint8_t)v;
         mark_changed();
     }

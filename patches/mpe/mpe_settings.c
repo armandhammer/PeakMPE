@@ -20,6 +20,7 @@
 #include "mpe.h"
 
 struct mpe_live mpe_live;
+uint32_t mpe_state_rev;
 
 /* Item name of the per-patch flag (patch_param_desc[0x1A2].name, patch.py). */
 const char mpe_flag_name[] = "MPE";
@@ -31,8 +32,7 @@ static uint8_t seen_valid;
  * RPN (CC 101/100) or an NRPN (CC 99/98). */
 static uint8_t rpn_msb[16], rpn_lsb[16], rpn_selected[16];
 
-__attribute__((weak)) void mpe_live_changed(void) {}
-
+PATCH_EARLY_INIT
 void mpe_settings_init(void)
 {
     for (int ch = 0; ch < 16; ch++)
@@ -43,7 +43,7 @@ void mpe_settings_init(void)
     }
 }
 
-static uint8_t setting(uint32_t offset, uint8_t max, uint8_t fallback)
+uint8_t mpe_setting_read(uint32_t offset, uint8_t max, uint8_t fallback)
 {
     uint8_t v = globals[offset];
     return v == 0 || v > max ? fallback : v;
@@ -51,18 +51,20 @@ static uint8_t setting(uint32_t offset, uint8_t max, uint8_t fallback)
 
 static void reset_ranges(int z)
 {
-    mpe_live.note_range[z] = setting(MPE_G_NOTE_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_NOTE_RANGE);
-    mpe_live.master_range[z] = setting(MPE_G_MASTER_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_MASTER_RANGE);
+    mpe_live.note_range[z] = mpe_setting_read(MPE_G_NOTE_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_NOTE_RANGE);
+    mpe_live.master_range[z] = mpe_setting_read(MPE_G_MASTER_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_MASTER_RANGE);
 }
 
-static void load_from_globals(void)
+void mpe_settings_view(struct mpe_live *out)
 {
     uint8_t zone = globals[MPE_G_ZONE];
-    uint8_t n = setting(MPE_G_MEMBERS, 15, MPE_DEFAULT_MEMBERS);
-    mpe_live.members[MPE_LOWER] = zone == 1 ? n : 0;
-    mpe_live.members[MPE_UPPER] = zone == 2 ? n : 0;
-    reset_ranges(MPE_LOWER);
-    reset_ranges(MPE_UPPER);
+    uint8_t n = mpe_setting_read(MPE_G_MEMBERS, 15, MPE_DEFAULT_MEMBERS);
+    uint8_t nr = mpe_setting_read(MPE_G_NOTE_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_NOTE_RANGE);
+    uint8_t mr = mpe_setting_read(MPE_G_MASTER_RANGE, MPE_MAX_RANGE, MPE_DEFAULT_MASTER_RANGE);
+    out->members[MPE_LOWER] = zone == 1 ? n : 0;
+    out->members[MPE_UPPER] = zone == 2 ? n : 0;
+    out->note_range[MPE_LOWER] = out->note_range[MPE_UPPER] = nr;
+    out->master_range[MPE_LOWER] = out->master_range[MPE_UPPER] = mr;
 }
 
 /* Takes over a changed Settings layout and refreshes the routing. Inlined
@@ -77,11 +79,10 @@ static inline __attribute__((always_inline)) void take_globals(void)
         }
     if (changed) {
         seen_valid = 1;
-        load_from_globals();
+        mpe_settings_view(&mpe_live);
+        mpe_state_rev++;
     }
-    mpe_route_update();  /* keeps mpe_zones current for the UI after flag and mode changes */
-    if (changed)
-        mpe_live_changed();
+    mpe_route_update();  /* cached: cheap unless mode, flags, layout or channels changed */
 }
 
 /* Replaces main_loop's globals_apply_poll call: runs it, then takes over a
@@ -114,6 +115,8 @@ void mpe_live_to_globals(void)
     globals[MPE_G_MASTER_RANGE] = mpe_live.master_range[z];
     for (int i = 0; i < 4; i++)
         seen[i] = globals[MPE_G_ZONE + i];
+    seen_valid = 1;
+    mpe_state_rev++;
 }
 
 /* Replaces settings_save_action's settings_save call: the live state is
@@ -161,7 +164,8 @@ static void data_entry(uint8_t ch, uint8_t value, const struct mpe_zone *z)
     if (rpn_lsb[ch] == 0 && (kind = range_zone(ch, z)) >= 0) {  /* RPN 0: bend range */
         if (value > MPE_MAX_RANGE)
             value = MPE_MAX_RANGE;
-        if (ch == 0 || ch == 15)
+        uint8_t master_ch = (kind == MPE_LOWER) ? 0u : 15u;
+        if (ch == master_ch)
             mpe_live.master_range[kind] = value;
         else
             mpe_live.note_range[kind] = value;
@@ -171,19 +175,21 @@ static void data_entry(uint8_t ch, uint8_t value, const struct mpe_zone *z)
     } else {
         return;
     }
-    mpe_live_changed();
+    mpe_state_rev++;
 }
 
 /* One CC on channel ch, zone z (0 when ch is in none). Tracks the RPN/NRPN
  * selection and applies RPN 0 and RPN 6. Returns 1 when the CC belongs to
  * the MPE patch and mustn't reach the firmware's cc: an RPN select or RPN
  * data on a zone channel. NRPN keeps working as stock. */
-int mpe_rpn_cc(uint8_t ch, uint8_t cc, uint8_t value, const struct mpe_zone *z)
+int mpe_rpn_cc(uint8_t ch, uint8_t ctrl, uint8_t value, const struct mpe_zone *z)
 {
-    switch (cc) {
+    ch &= 0x0Fu;
+    value &= 0x7Fu;
+    switch (ctrl & 0x7Fu) {
     case 101:
     case 100:
-        if (cc == 101)
+        if ((ctrl & 0x7Fu) == 101)
             rpn_msb[ch] = value;
         else
             rpn_lsb[ch] = value;
@@ -191,6 +197,8 @@ int mpe_rpn_cc(uint8_t ch, uint8_t cc, uint8_t value, const struct mpe_zone *z)
         return z != 0;
     case 99:
     case 98:
+        rpn_msb[ch] = 0x7F;
+        rpn_lsb[ch] = 0x7F;
         rpn_selected[ch] = 0;
         return 0;
     case 6:
